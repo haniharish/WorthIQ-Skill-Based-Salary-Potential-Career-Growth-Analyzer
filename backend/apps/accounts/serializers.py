@@ -8,6 +8,9 @@ User = get_user_model()
 
 
 class UserRegistrationSerializer(serializers.ModelSerializer):
+    # Declare email explicitly so DRF does not attach UniqueValidator before
+    # RegisterView handles verified-duplicate rejection vs pending-account recovery.
+    email = serializers.EmailField(required=True)
     password = serializers.CharField(
         write_only=True,
         required=True,
@@ -32,10 +35,7 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         return cleaned
 
     def validate_email(self, value):
-        normalized_email = value.lower().strip()
-        if User.objects.filter(email__iexact=normalized_email).exists():
-            raise serializers.ValidationError("An account with this email already exists.")
-        return normalized_email
+        return value.lower().strip()
 
     def validate(self, attrs):
         if attrs.get('password') != attrs.get('confirm_password'):

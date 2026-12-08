@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -20,7 +20,15 @@ export const RegisterPage = () => {
   });
   const [errors, setErrors] = useState({});
   const [serverError, setServerError] = useState('');
+  const [pendingRecovery, setPendingRecovery] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
+
+  // Clear stale error/recovery states whenever returning to registration page
+  useEffect(() => {
+    setErrors({});
+    setServerError('');
+    setPendingRecovery(null);
+  }, []);
 
   const validate = () => {
     const newErrors = {};
@@ -57,8 +65,12 @@ export const RegisterPage = () => {
     if (errors[name]) {
       setErrors((prev) => ({ ...prev, [name]: '' }));
     }
+    if (name === 'email' && pendingRecovery) {
+      setPendingRecovery(null);
+    }
     if (serverError) {
       setServerError('');
+      setPendingRecovery(null);
     }
   };
 
@@ -67,7 +79,9 @@ export const RegisterPage = () => {
     if (!validate()) return;
 
     setIsLoading(true);
+    setErrors({});
     setServerError('');
+    setPendingRecovery(null);
 
     const cleanEmail = formData.email.trim().toLowerCase();
 
@@ -79,8 +93,11 @@ export const RegisterPage = () => {
         confirm_password: formData.confirm_password,
       });
 
-      if (resp?.verification_required) {
-        toast.info('Verification code sent! Please check your email.');
+      if (resp?.requires_verification || resp?.verification_required) {
+        setServerError('');
+        setErrors({});
+        setPendingRecovery(null);
+        toast.success(resp.message || 'Verification code sent! Please check your email.');
         navigate('/verify-otp', {
           state: {
             email: cleanEmail,
@@ -96,8 +113,17 @@ export const RegisterPage = () => {
       console.error('Registration error:', err);
       if (err.response?.data) {
         const data = err.response.data;
-        if (data.email) {
-          setErrors((prev) => ({ ...prev, email: Array.isArray(data.email) ? data.email.join(' ') : data.email }));
+        const canRecoverToVerify = Boolean(data.requires_verification || data.verification_required);
+
+        if (canRecoverToVerify) {
+          setPendingRecovery({
+            email: cleanEmail,
+            maskedEmail: data.email_masked || (typeof data.email === 'string' ? data.email : ''),
+          });
+        }
+
+        if (data.email && Array.isArray(data.email)) {
+          setErrors((prev) => ({ ...prev, email: data.email.join(' ') }));
         } else if (data.password) {
           setErrors((prev) => ({ ...prev, password: Array.isArray(data.password) ? data.password.join(' ') : data.password }));
         } else if (data.confirm_password) {
@@ -110,7 +136,9 @@ export const RegisterPage = () => {
           setServerError('Registration failed. Please check your information.');
         }
       } else {
-        setServerError('Cannot connect to WorthIQ backend server. Please check your internet connection or verify the backend service is active.');
+        setServerError(
+          'Cannot connect to WorthIQ backend server. Please check your internet connection and retry.'
+        );
       }
     } finally {
       setIsLoading(false);
@@ -132,9 +160,42 @@ export const RegisterPage = () => {
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-white py-8 px-6 sm:px-10 shadow-sm border border-slate-200/90 rounded-2xl">
           {serverError && (
-            <div className="mb-6 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
-              <span>{serverError}</span>
+            <div className="mb-6 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs space-y-2">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                <span>{serverError}</span>
+              </div>
+              {pendingRecovery && (
+                <div className="pl-6">
+                  <Link
+                    to="/verify-otp"
+                    state={{
+                      email: pendingRecovery.email,
+                      maskedEmail: pendingRecovery.maskedEmail,
+                      cooldownSeconds: 0,
+                    }}
+                    className="font-semibold text-indigo-700 hover:text-indigo-800 underline"
+                  >
+                    Go to verification screen &amp; resend code &rarr;
+                  </Link>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!serverError && pendingRecovery && (
+            <div className="mb-6 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs">
+              <Link
+                to="/verify-otp"
+                state={{
+                  email: pendingRecovery.email,
+                  maskedEmail: pendingRecovery.maskedEmail,
+                  cooldownSeconds: 0,
+                }}
+                className="font-semibold text-indigo-700 hover:text-indigo-900 underline"
+              >
+                Already registered? Verify or resend OTP for {pendingRecovery.email} &rarr;
+              </Link>
             </div>
           )}
 

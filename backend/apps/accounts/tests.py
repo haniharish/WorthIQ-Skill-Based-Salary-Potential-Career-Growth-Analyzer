@@ -17,6 +17,7 @@ from apps.accounts.models import EmailOTP
 from apps.accounts.services.brevo_service import (
     BrevoConfigurationError,
     BrevoDeliveryError,
+    is_brevo_configured,
     send_transactional_email,
 )
 from apps.accounts.services.otp_service import (
@@ -62,6 +63,7 @@ class BrevoServiceTests(TestCase):
     @patch('apps.accounts.services.brevo_service.requests.post')
     def test_send_transactional_email_success_structure(self, mock_post):
         mock_post.return_value = _mock_brevo_success()
+        self.assertTrue(is_brevo_configured())
         result = send_transactional_email(
             recipient_email='candidate@worthiq.test',
             recipient_name='Candidate User',
@@ -69,7 +71,9 @@ class BrevoServiceTests(TestCase):
             html_content='<p>123456</p>',
             text_content='123456',
         )
-        self.assertEqual(result['messageId'], '<test-msg-123@brevo.test>')
+        self.assertTrue(result['accepted'])
+        self.assertEqual(result['status_code'], 201)
+        self.assertEqual(result['message_id'], '<test-msg-123@brevo.test>')
         mock_post.assert_called_once()
         _, kwargs = mock_post.call_args
         self.assertEqual(kwargs['headers']['api-key'], 'test-brevo-secret-key-not-real')
@@ -80,6 +84,20 @@ class BrevoServiceTests(TestCase):
 
     @override_settings(BREVO_API_KEY='', BREVO_SENDER_EMAIL='')
     def test_missing_brevo_env_vars_raises_configuration_error(self):
+        self.assertFalse(is_brevo_configured())
+        with self.assertRaises(BrevoConfigurationError) as ctx:
+            send_transactional_email(
+                recipient_email='candidate@worthiq.test',
+                recipient_name='Candidate',
+                subject='Test',
+                html_content='<p>000123</p>',
+                text_content='000123',
+            )
+        self.assertEqual(ctx.exception.error_code, 'email_service_not_configured')
+
+    @override_settings(BREVO_API_KEY='your-brevo-v3-api-key-here', BREVO_SENDER_EMAIL='noreply@yourdomain.com')
+    def test_placeholder_brevo_env_vars_treated_as_unconfigured(self):
+        self.assertFalse(is_brevo_configured())
         with self.assertRaises(BrevoConfigurationError):
             send_transactional_email(
                 recipient_email='candidate@worthiq.test',
@@ -92,11 +110,19 @@ class BrevoServiceTests(TestCase):
     @override_settings(**TEST_BREVO_SETTINGS)
     @patch('apps.accounts.services.brevo_service.requests.post')
     def test_brevo_error_responses_handled_safely(self, mock_post):
-        for code in (400, 401, 403, 429, 500):
+        expected_codes = {
+            400: 'brevo_sender_invalid',
+            401: 'brevo_auth_failed',
+            403: 'brevo_auth_failed',
+            429: 'brevo_rate_limited',
+            500: 'brevo_api_error',
+        }
+        for code, expected_err_code in expected_codes.items():
             resp = MagicMock()
             resp.status_code = code
+            resp.json.return_value = {'code': 'invalid_parameter'}
             mock_post.return_value = resp
-            with self.assertRaises(BrevoDeliveryError):
+            with self.assertRaises(BrevoDeliveryError) as ctx:
                 send_transactional_email(
                     recipient_email='candidate@worthiq.test',
                     recipient_name='Candidate',
@@ -104,6 +130,7 @@ class BrevoServiceTests(TestCase):
                     html_content='<p>123456</p>',
                     text_content='123456',
                 )
+            self.assertEqual(ctx.exception.error_code, expected_err_code)
 
     @override_settings(**TEST_BREVO_SETTINGS)
     @patch('apps.accounts.services.brevo_service.requests.post', side_effect=requests.Timeout('timed out'))
@@ -186,6 +213,8 @@ class AuthenticationAndOTPFlowTests(TestCase):
             resp, otp_code, sent_json = self._register_and_capture_otp(mock_post)
 
         # Response must require verification and MUST NOT return JWTs or plaintext OTP
+        self.assertTrue(resp.data.get('success'))
+        self.assertTrue(resp.data.get('requires_verification'))
         self.assertTrue(resp.data.get('verification_required'))
         self.assertNotIn('tokens', resp.data)
         self.assertNotIn(otp_code, str(resp.data))
@@ -294,11 +323,36 @@ class AuthenticationAndOTPFlowTests(TestCase):
         self.assertEqual(login_resp.status_code, status.HTTP_400_BAD_REQUEST)
 
     @patch('apps.accounts.services.brevo_service.requests.post', side_effect=requests.Timeout('timeout'))
-    def test_brevo_failure_during_registration_rolls_back_pending_user(self, _mock_post):
+    def test_brevo_failure_preserves_pending_account_and_allows_recovery(self, mock_post):
         resp = self.client.post(self.register_url, self.user_data, format='json')
         self.assertEqual(resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
-        self.assertFalse(User.objects.filter(email=self.user_data['email']).exists())
+        self.assertFalse(resp.data.get('success'))
+        self.assertTrue(resp.data.get('can_retry'))
+        self.assertTrue(resp.data.get('requires_verification'))
+
+        # Pending unverified account is preserved cleanly without unusable active OTPs
+        pending_user = User.objects.get(email=self.user_data['email'])
+        self.assertFalse(pending_user.is_active)
+        self.assertFalse(pending_user.is_email_verified)
         self.assertEqual(EmailOTP.objects.count(), 0)
+
+        # Once Brevo recovers, user can re-submit registration or resend OTP without duplicate error
+        mock_post.side_effect = None
+        mock_post.return_value = _mock_brevo_success()
+        retry_resp = self.client.post(self.register_url, self.user_data, format='json')
+        self.assertEqual(retry_resp.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(retry_resp.data.get('success'))
+        otp_code = _extract_otp_from_payload(mock_post.call_args.kwargs['json'])
+
+        verify_resp = self.client.post(
+            self.verify_otp_url,
+            {'email': self.user_data['email'], 'otp': otp_code},
+            format='json',
+        )
+        self.assertEqual(verify_resp.status_code, status.HTTP_200_OK)
+        pending_user.refresh_from_db()
+        self.assertTrue(pending_user.is_active)
+        self.assertTrue(pending_user.is_email_verified)
 
     @patch('apps.accounts.services.brevo_service.requests.post')
     def test_invalid_otp_max_attempts_expired_and_wrong_account_or_purpose(self, mock_post):

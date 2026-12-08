@@ -3,6 +3,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -66,6 +67,8 @@ class RegisterView(APIView):
     POST /api/auth/register/
     Creates an inactive, unverified account and dispatches a 6-digit OTP via Brevo.
     Does NOT issue JWT authentication tokens before email verification succeeds.
+    Preserves pending unverified accounts if email delivery fails so users can retry
+    or request a new OTP without duplicate-account deadlocks.
     """
 
     permission_classes = [AllowAny]
@@ -77,23 +80,78 @@ class RegisterView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
+        email = serializer.validated_data['email']
+        full_name = serializer.validated_data['full_name']
+        password = serializer.validated_data['password']
         client_ip = get_client_ip(request)
-        try:
-            with transaction.atomic():
-                user = serializer.save()
-                issue_otp(
-                    user=user,
+        now = timezone.now()
+
+        with transaction.atomic():
+            existing_user = User.objects.select_for_update().filter(email__iexact=email).first()
+            if existing_user is not None:
+                if existing_user.is_email_verified:
+                    return Response(
+                        {'email': ['An account with this email already exists.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                has_active_otp = EmailOTP.objects.filter(
+                    user=existing_user,
                     purpose=EmailOTP.PURPOSE_REGISTRATION,
-                    client_ip=client_ip,
-                    enforce_cooldown=False,
-                )
+                    is_used=False,
+                    expires_at__gt=now,
+                ).exists()
+                if has_active_otp:
+                    return Response(
+                        {
+                            'email': [
+                                'An account with this email already exists and is awaiting verification. '
+                                'Please verify your email or request a new code.'
+                            ],
+                            'code': 'pending_verification_exists',
+                            'requires_verification': True,
+                            'verification_required': True,
+                            'email_masked': mask_email(existing_user.email),
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                # Safe recovery for an unverified pending user whose prior OTP failed or expired
+                existing_user.full_name = full_name
+                existing_user.set_password(password)
+                existing_user.is_active = False
+                existing_user.is_email_verified = False
+                existing_user.save(update_fields=['full_name', 'password', 'is_active', 'is_email_verified'])
+                user = existing_user
+            else:
+                user = serializer.save()
+
+        # Dispatch OTP email OUTSIDE database transaction so pending account persists safely
+        try:
+            issue_otp(
+                user=user,
+                purpose=EmailOTP.PURPOSE_REGISTRATION,
+                client_ip=client_ip,
+                enforce_cooldown=False,
+            )
         except OTPServiceError as exc:
-            payload = {'detail': exc.message, 'code': exc.code, **exc.extra}
+            payload = {
+                'success': False,
+                'detail': exc.message,
+                'code': exc.code,
+                'requires_verification': True,
+                'verification_required': True,
+                'can_retry': True,
+                'email': mask_email(user.email),
+                **exc.extra,
+            }
             return Response(payload, status=exc.http_status)
 
         return Response(
             {
-                'message': 'Registration successful. Please verify your email using the 6-digit code sent to your inbox.',
+                'success': True,
+                'message': 'Verification code sent successfully.',
+                'requires_verification': True,
                 'verification_required': True,
                 'email': mask_email(user.email),
                 'expires_in_minutes': int(getattr(settings, 'OTP_EXPIRY_MINUTES', 5)),

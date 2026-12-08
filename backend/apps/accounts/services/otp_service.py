@@ -2,6 +2,10 @@
 Reusable Cryptographic OTP & Password Reset Service for WorthIQ.
 Handles generation, salted HMAC-SHA256 hashing, constant-time verification,
 attempt limiting, resend cooldowns, rate limiting, and atomic state transitions.
+
+External Brevo HTTP calls intentionally execute outside PostgreSQL database
+transactions so slow network requests never hold DB locks and email failures leave
+pending accounts cleanly recoverable.
 """
 
 import hashlib
@@ -114,7 +118,7 @@ def _check_ip_rate_limit(client_ip: str | None) -> None:
         )
 
 
-def _send_otp_email_for_purpose(user: User, purpose: str, otp_code: str, expiry_minutes: int) -> None:
+def _send_otp_email_for_purpose(user: User, purpose: str, otp_code: str, expiry_minutes: int) -> dict:
     if purpose == EmailOTP.PURPOSE_REGISTRATION:
         subject, html_body, text_body = build_registration_otp_email(otp_code, expiry_minutes)
     elif purpose == EmailOTP.PURPOSE_PASSWORD_RESET:
@@ -122,7 +126,7 @@ def _send_otp_email_for_purpose(user: User, purpose: str, otp_code: str, expiry_
     else:
         raise OTPServiceError("Unsupported OTP purpose.", code='invalid_purpose', http_status=400)
 
-    send_transactional_email(
+    return send_transactional_email(
         recipient_email=user.email,
         recipient_name=user.full_name,
         subject=subject,
@@ -139,9 +143,12 @@ def issue_otp(
     enforce_cooldown: bool = True,
 ) -> EmailOTP:
     """
-    Issues a new 6-digit OTP for `user` and `purpose`, enforces cooldown and hourly resend
-    limits, sends the email via Brevo, and invalidates previous active OTPs ONLY upon
-    successful delivery so failed sends never leave an account stranded without a retry.
+    Issues a new 6-digit OTP for `user` and `purpose`:
+    1. Persists the new hashed OTP in a short atomic DB transaction.
+    2. Dispatches via Brevo API OUTSIDE the DB transaction.
+    3. On Brevo acceptance, invalidates older unused OTPs in an atomic DB update.
+    4. On Brevo failure, removes the unsent OTP record cleanly so prior active OTPs
+       and cooldown windows are not corrupted and the pending user can retry safely.
     """
     now = timezone.now()
     cooldown_seconds = int(getattr(settings, 'OTP_RESEND_COOLDOWN_SECONDS', 60))
@@ -182,15 +189,8 @@ def issue_otp(
     otp_hash = hash_secret_value(raw_otp)
     next_resend_count = (latest_otp.resend_count + 1) if latest_otp else 1
 
-    # Deliver via Brevo inside an atomic block; if delivery raises, transaction rolls back
-    # cleanly without creating an unusable OTP or invalidating prior active state.
+    # Stage 1: Commit new OTP record in a fast local transaction
     with transaction.atomic():
-        EmailOTP.objects.filter(
-            user=user,
-            purpose=purpose,
-            is_used=False,
-        ).update(is_used=True)
-
         otp_record = EmailOTP.objects.create(
             user=user,
             email=user.email.lower(),
@@ -202,14 +202,32 @@ def issue_otp(
             requested_ip=client_ip,
         )
 
-        try:
-            _send_otp_email_for_purpose(user, purpose, raw_otp, expiry_minutes)
-        except (BrevoConfigurationError, BrevoDeliveryError) as exc:
-            raise OTPServiceError(
-                str(exc),
-                code='email_delivery_failed',
+    # Stage 2: Execute external Brevo HTTP call outside DB transaction
+    try:
+        delivery_result = _send_otp_email_for_purpose(user, purpose, raw_otp, expiry_minutes)
+        if not delivery_result or not delivery_result.get('accepted'):
+            raise BrevoDeliveryError(
+                "Email provider did not confirm acceptance of the verification email.",
+                error_code='brevo_not_accepted',
                 http_status=503,
-            ) from exc
+            )
+    except (BrevoConfigurationError, BrevoDeliveryError) as exc:
+        # Clean up the unsent OTP record so prior active OTPs & retry flows stay intact
+        EmailOTP.objects.filter(id=otp_record.id).delete()
+        raise OTPServiceError(
+            str(exc),
+            code=exc.error_code,
+            http_status=exc.http_status,
+            extra={'retryable': True},
+        ) from exc
+
+    # Stage 3: Invalidate any older unused OTPs once Brevo accepted the replacement
+    with transaction.atomic():
+        EmailOTP.objects.filter(
+            user=user,
+            purpose=purpose,
+            is_used=False,
+        ).exclude(id=otp_record.id).update(is_used=True)
 
     logger.info("Issued %s OTP record #%s for user_id=%s.", purpose, otp_record.id, user.id)
     return otp_record
@@ -288,7 +306,6 @@ def verify_registration_otp(*, email: str, otp_code: str) -> User:
 
         is_valid = verify_secret_value(otp_code.strip(), otp_record.otp_hash)
         if not is_valid:
-            # Record failed attempt cleanly and return failure after transaction block exits
             otp_id = otp_record.id
         else:
             otp_record.is_used = True
@@ -391,7 +408,6 @@ def verify_password_reset_otp(*, email: str, otp_code: str) -> str:
                     'reset_token_used',
                 ]
             )
-            # Invalidate any older password reset tokens/OTPs
             EmailOTP.objects.filter(
                 user=user,
                 purpose=EmailOTP.PURPOSE_PASSWORD_RESET,
@@ -483,7 +499,6 @@ def complete_password_reset(*, email: str, reset_token: str, new_password: str) 
             purpose=EmailOTP.PURPOSE_PASSWORD_RESET,
         ).update(is_used=True, reset_token_used=True, reset_token_hash='')
 
-        # Invalidate existing persistent refresh tokens for security
         for token in OutstandingToken.objects.filter(user=user):
             BlacklistedToken.objects.get_or_create(token=token)
 

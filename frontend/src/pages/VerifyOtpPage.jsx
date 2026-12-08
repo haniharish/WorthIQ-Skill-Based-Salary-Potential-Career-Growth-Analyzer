@@ -48,6 +48,11 @@ export const VerifyOtpPage = () => {
   const [cooldown, setCooldown] = useState(stateEmail ? initialCooldown : 0);
 
   useEffect(() => {
+    setServerError('');
+    setFeedbackMsg('');
+  }, []);
+
+  useEffect(() => {
     if (cooldown <= 0) return undefined;
     const timer = setInterval(() => {
       setCooldown((prev) => (prev <= 1 ? 0 : prev - 1));

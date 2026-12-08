@@ -11,13 +11,46 @@ from django.conf import settings
 
 logger = logging.getLogger('accounts.brevo')
 
+PLACEHOLDER_API_KEYS = {'', 'your-brevo-v3-api-key-here', 'changeme'}
+PLACEHOLDER_SENDERS = {'', 'noreply@yourdomain.com', 'your-verified-sender@example.com'}
+
 
 class BrevoConfigurationError(Exception):
     """Raised when required Brevo environment settings are missing or invalid."""
 
+    def __init__(self, message: str, error_code: str = 'email_service_not_configured', http_status: int = 503):
+        super().__init__(message)
+        self.error_code = error_code
+        self.http_status = http_status
+
 
 class BrevoDeliveryError(Exception):
     """Raised when Brevo transactional email delivery fails."""
+
+    def __init__(self, message: str, error_code: str = 'email_delivery_failed', http_status: int = 503):
+        super().__init__(message)
+        self.error_code = error_code
+        self.http_status = http_status
+
+
+def _clean_setting(name: str, default: str = '') -> str:
+    raw = str(getattr(settings, name, default) or default).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    return raw
+
+
+def is_brevo_configured() -> bool:
+    """Checks without exposing secrets whether Brevo API credentials & sender are configured."""
+    api_key = _clean_setting('BREVO_API_KEY')
+    sender_email = _clean_setting('BREVO_SENDER_EMAIL')
+    return (
+        bool(api_key)
+        and api_key not in PLACEHOLDER_API_KEYS
+        and bool(sender_email)
+        and sender_email.lower() not in PLACEHOLDER_SENDERS
+        and '@' in sender_email
+    )
 
 
 def build_registration_otp_email(otp_code: str, expiry_minutes: int) -> tuple[str, str, str]:
@@ -124,7 +157,7 @@ def build_password_reset_otp_email(otp_code: str, expiry_minutes: int) -> tuple[
                 <span style="font-size:32px;font-weight:800;letter-spacing:8px;color:#9a3412;font-family:'Courier New',Courier,monospace;">{safe_otp}</span>
               </div>
               <p style="margin:0 0 16px;font-size:14px;color:#334155;">This code expires in <strong>{expiry_minutes} minutes</strong>.</p>
-              <p style="margin:0 0 24px;font-size:13px;line-height:1.5;color:#64748b;">If you did not request a password reset, you can safely ignore this email. Your password will remain unchanged.</p>
+              <p style="margin:0 0 24px;font-size:13px;line-height:1.5;color:#64748b;">If you did not request a password reset, please ignore this email. Your password will remain unchanged.</p>
               <p style="margin:0;font-size:14px;line-height:1.6;">Regards,<br /><strong>WorthIQ Team</strong></p>
             </td>
           </tr>
@@ -148,19 +181,28 @@ def send_transactional_email(
 ) -> dict:
     """
     Sends a transactional email using the Brevo v3 REST API.
-    Raises BrevoConfigurationError if credentials/sender are absent,
-    or BrevoDeliveryError on HTTP/network errors.
+    Returns structured acceptance metadata {'accepted': True, 'status_code': ..., 'message_id': ...}.
+    Differentiates missing configuration, invalid API key, invalid sender/payload,
+    rate limits, network timeouts, connection failures, and server errors.
     """
-    api_key = getattr(settings, 'BREVO_API_KEY', '').strip()
-    sender_email = getattr(settings, 'BREVO_SENDER_EMAIL', '').strip()
-    sender_name = getattr(settings, 'BREVO_SENDER_NAME', 'WorthIQ').strip() or 'WorthIQ'
-    api_url = getattr(settings, 'BREVO_API_URL', 'https://api.brevo.com/v3/smtp/email').strip()
+    api_key = _clean_setting('BREVO_API_KEY')
+    sender_email = _clean_setting('BREVO_SENDER_EMAIL')
+    sender_name = _clean_setting('BREVO_SENDER_NAME', 'WorthIQ') or 'WorthIQ'
+    api_url = _clean_setting('BREVO_API_URL', 'https://api.brevo.com/v3/smtp/email')
     timeout = int(getattr(settings, 'BREVO_TIMEOUT_SECONDS', 10))
 
-    if not api_key or not sender_email:
-        logger.error("Brevo email service is not configured (missing API key or sender email).")
+    if (
+        not api_key
+        or api_key in PLACEHOLDER_API_KEYS
+        or not sender_email
+        or sender_email.lower() in PLACEHOLDER_SENDERS
+        or '@' not in sender_email
+    ):
+        logger.error("Brevo email service configuration missing (BREVO_API_KEY or BREVO_SENDER_EMAIL).")
         raise BrevoConfigurationError(
-            "Email delivery service is not configured. Please contact support or configure Brevo credentials."
+            "Email delivery service is not configured. Please contact support or configure Brevo credentials.",
+            error_code='email_service_not_configured',
+            http_status=503,
         )
 
     headers = {
@@ -189,28 +231,63 @@ def send_transactional_email(
         response = requests.post(api_url, json=payload, headers=headers, timeout=timeout)
     except requests.Timeout as exc:
         logger.error("Brevo API request timed out after %ss.", timeout)
-        raise BrevoDeliveryError("Email service timed out while sending verification code. Please try again.") from exc
+        raise BrevoDeliveryError(
+            "Email service timed out while sending verification code. Please try again.",
+            error_code='brevo_timeout',
+            http_status=503,
+        ) from exc
     except requests.RequestException as exc:
         logger.error("Brevo API network error: %s", type(exc).__name__)
-        raise BrevoDeliveryError("Unable to reach the email delivery service. Please try again shortly.") from exc
+        raise BrevoDeliveryError(
+            "Unable to reach the email delivery service. Please try again shortly.",
+            error_code='brevo_connection_error',
+            http_status=503,
+        ) from exc
 
     if response.status_code in (200, 201, 202):
         try:
-            return response.json()
+            body = response.json() or {}
         except ValueError:
-            return {'status': 'sent'}
+            body = {}
+        return {
+            'accepted': True,
+            'status_code': response.status_code,
+            'message_id': body.get('messageId'),
+        }
 
     if response.status_code in (401, 403):
         logger.error("Brevo authentication failed with status %s.", response.status_code)
-        raise BrevoDeliveryError("Email provider authentication failed. Please verify service configuration.")
+        raise BrevoDeliveryError(
+            "Email provider authentication failed. Please verify Brevo API credentials.",
+            error_code='brevo_auth_failed',
+            http_status=502,
+        )
 
     if response.status_code == 429:
         logger.warning("Brevo rate limit reached (HTTP 429).")
-        raise BrevoDeliveryError("Email delivery rate limit reached. Please wait a moment and try again.")
+        raise BrevoDeliveryError(
+            "Email delivery rate limit reached. Please wait a moment and try again.",
+            error_code='brevo_rate_limited',
+            http_status=429,
+        )
 
     if response.status_code == 400:
-        logger.error("Brevo rejected transactional email payload with HTTP 400.")
-        raise BrevoDeliveryError("Email delivery failed due to sender or recipient validation error.")
+        err_code_detail = ''
+        try:
+            err_body = response.json() or {}
+            err_code_detail = str(err_body.get('code', ''))[:64]
+        except ValueError:
+            pass
+        logger.error("Brevo rejected email payload with HTTP 400 (%s).", err_code_detail or 'invalid_payload')
+        raise BrevoDeliveryError(
+            "Email delivery was rejected by the mail provider. Please check the email address and sender configuration.",
+            error_code='brevo_sender_invalid',
+            http_status=502,
+        )
 
-    logger.error("Brevo transactional email failed with status %s.", response.status_code)
-    raise BrevoDeliveryError("Email delivery service encountered a temporary error. Please try again later.")
+    logger.error("Brevo transactional email failed with HTTP status %s.", response.status_code)
+    raise BrevoDeliveryError(
+        "Email delivery service encountered a temporary error. Please try again later.",
+        error_code='brevo_api_error',
+        http_status=503,
+    )
