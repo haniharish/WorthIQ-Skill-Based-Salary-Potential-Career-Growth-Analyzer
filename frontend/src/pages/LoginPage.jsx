@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { Logo } from '../components/common/Logo';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
-import { Mail, Lock, AlertCircle, ArrowRight } from 'lucide-react';
+import { Mail, Lock, AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
 
 export const LoginPage = () => {
   const { login } = useAuth();
@@ -12,13 +12,15 @@ export const LoginPage = () => {
   const location = useLocation();
 
   const [formData, setFormData] = useState({
-    email: '',
+    email: location.state?.verifiedEmail || '',
     password: '',
   });
   const [errors, setErrors] = useState({});
   const [serverError, setServerError] = useState('');
+  const [needsVerification, setNeedsVerification] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
+  const justVerified = Boolean(location.state?.justVerified);
   // If user was redirected from a protected route
   const from = location.state?.from?.pathname || '/dashboard';
 
@@ -48,6 +50,7 @@ export const LoginPage = () => {
     }
     if (serverError) {
       setServerError('');
+      setNeedsVerification(false);
     }
   };
 
@@ -57,11 +60,11 @@ export const LoginPage = () => {
 
     setIsLoading(true);
     setServerError('');
+    setNeedsVerification(false);
 
     try {
-      const response = await login(formData.email, formData.password);
-      
-      // If user hasn't set up a profile yet, navigate to setup, otherwise dashboard
+      const response = await login(formData.email.trim().toLowerCase(), formData.password);
+
       if (response.user && !response.user.has_profile) {
         navigate('/profile/setup');
       } else {
@@ -71,7 +74,10 @@ export const LoginPage = () => {
       console.error('Login error:', err);
       if (err.response?.data) {
         const data = err.response.data;
-        if (typeof data === 'string') {
+        if (data.verification_required || data.code === 'email_not_verified') {
+          setNeedsVerification(true);
+          setServerError(data.detail || 'Please verify your email address before signing in.');
+        } else if (typeof data === 'string') {
           setServerError(data);
         } else if (data.non_field_errors) {
           setServerError(data.non_field_errors.join(' '));
@@ -106,10 +112,30 @@ export const LoginPage = () => {
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-white py-8 px-6 sm:px-10 shadow-sm border border-slate-200/90 rounded-2xl">
+          {justVerified && !serverError && (
+            <div className="mb-6 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+              <span>Your email has been verified. Please sign in below.</span>
+            </div>
+          )}
+
           {serverError && (
-            <div className="mb-6 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
-              <span>{serverError}</span>
+            <div className="mb-6 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs space-y-2">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                <span>{serverError}</span>
+              </div>
+              {needsVerification && (
+                <div className="pl-6">
+                  <Link
+                    to="/verify-otp"
+                    state={{ email: formData.email.trim().toLowerCase(), cooldownSeconds: 0 }}
+                    className="font-semibold text-indigo-700 hover:text-indigo-800 underline"
+                  >
+                    Enter or resend your 6-digit verification code &rarr;
+                  </Link>
+                </div>
+              )}
             </div>
           )}
 
@@ -149,9 +175,9 @@ export const LoginPage = () => {
                 />
                 <span>Remember me</span>
               </label>
-              <span className="text-indigo-600 hover:text-indigo-700 font-medium cursor-pointer">
+              <Link to="/forgot-password" className="text-indigo-600 hover:text-indigo-700 font-medium">
                 Forgot password?
-              </span>
+              </Link>
             </div>
 
             <Button

@@ -76,23 +76,27 @@ export const AuthProvider = ({ children }) => {
 
   const register = async (userData) => {
     const data = await authService.register(userData);
-    setUser(data.user);
-    setTokens(data.tokens);
-    localStorage.setItem('worthiq_user', JSON.stringify(data.user));
-    localStorage.setItem('worthiq_tokens', JSON.stringify(data.tokens));
-    setProfile(null);
+    // When email OTP verification is required, do not store session tokens until verified
+    if (data?.tokens?.access && data?.user) {
+      setUser(data.user);
+      setTokens(data.tokens);
+      localStorage.setItem('worthiq_user', JSON.stringify(data.user));
+      localStorage.setItem('worthiq_tokens', JSON.stringify(data.tokens));
+      setProfile(null);
+    }
     return data;
   };
 
   const logout = async () => {
     const currentRefreshToken = tokens?.refresh;
+    const currentAccessToken = tokens?.access;
     setUser(null);
     setTokens(null);
     setProfile(null);
     localStorage.removeItem('worthiq_user');
     localStorage.removeItem('worthiq_tokens');
     if (currentRefreshToken) {
-      await authService.logout(currentRefreshToken);
+      await authService.logout(currentRefreshToken, currentAccessToken);
     }
   };
 

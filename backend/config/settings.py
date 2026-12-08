@@ -161,6 +161,17 @@ REST_FRAMEWORK = {
         'rest_framework.renderers.JSONRenderer',
         'rest_framework.renderers.BrowsableAPIRenderer',
     ),
+    'DEFAULT_THROTTLE_RATES': {
+        'otp_request': os.getenv('OTP_REQUEST_THROTTLE_RATE', '10/min'),
+        'otp_verify': os.getenv('OTP_VERIFY_THROTTLE_RATE', '20/min'),
+    },
+}
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'worthiq-default-cache',
+    }
 }
 
 # Simple JWT Configuration
@@ -242,4 +253,18 @@ if not DEBUG:
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+# Brevo Transactional Email & OTP Security Configuration
+BREVO_API_KEY = os.getenv('BREVO_API_KEY', '').strip()
+BREVO_SENDER_EMAIL = os.getenv('BREVO_SENDER_EMAIL', '').strip()
+BREVO_SENDER_NAME = os.getenv('BREVO_SENDER_NAME', 'WorthIQ').strip() or 'WorthIQ'
+BREVO_API_URL = os.getenv('BREVO_API_URL', 'https://api.brevo.com/v3/smtp/email').strip()
+BREVO_TIMEOUT_SECONDS = int(os.getenv('BREVO_TIMEOUT_SECONDS', '10'))
+
+OTP_EXPIRY_MINUTES = int(os.getenv('OTP_EXPIRY_MINUTES', '5'))
+OTP_RESEND_COOLDOWN_SECONDS = int(os.getenv('OTP_RESEND_COOLDOWN_SECONDS', '60'))
+OTP_MAX_ATTEMPTS = int(os.getenv('OTP_MAX_ATTEMPTS', '5'))
+OTP_MAX_RESENDS_PER_HOUR = int(os.getenv('OTP_MAX_RESENDS_PER_HOUR', '5'))
+OTP_IP_MAX_REQUESTS_PER_HOUR = int(os.getenv('OTP_IP_MAX_REQUESTS_PER_HOUR', '20'))
+PASSWORD_RESET_TOKEN_EXPIRY_MINUTES = int(os.getenv('PASSWORD_RESET_TOKEN_EXPIRY_MINUTES', '10'))
 

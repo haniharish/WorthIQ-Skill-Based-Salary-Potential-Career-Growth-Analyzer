@@ -1,14 +1,16 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { Logo } from '../components/common/Logo';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
-import { User, Mail, Lock, AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
+import { User, Mail, Lock, AlertCircle, ArrowRight } from 'lucide-react';
 
 export const RegisterPage = () => {
   const { register } = useAuth();
   const navigate = useNavigate();
+  const toast = useToast();
 
   const [formData, setFormData] = useState({
     full_name: '',
@@ -67,16 +69,29 @@ export const RegisterPage = () => {
     setIsLoading(true);
     setServerError('');
 
+    const cleanEmail = formData.email.trim().toLowerCase();
+
     try {
-      await register({
+      const resp = await register({
         full_name: formData.full_name.trim(),
-        email: formData.email.trim().toLowerCase(),
+        email: cleanEmail,
         password: formData.password,
         confirm_password: formData.confirm_password,
       });
 
-      // Newly registered users are navigated straight to Profile Setup
-      navigate('/profile/setup');
+      if (resp?.verification_required) {
+        toast.info('Verification code sent! Please check your email.');
+        navigate('/verify-otp', {
+          state: {
+            email: cleanEmail,
+            maskedEmail: resp.email,
+            cooldownSeconds: resp.cooldown_seconds ?? 60,
+            expiresInMinutes: resp.expires_in_minutes ?? 5,
+          },
+        });
+      } else {
+        navigate('/profile/setup');
+      }
     } catch (err) {
       console.error('Registration error:', err);
       if (err.response?.data) {
