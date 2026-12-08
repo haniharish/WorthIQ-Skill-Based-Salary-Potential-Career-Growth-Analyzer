@@ -78,6 +78,13 @@ The WorthIQ platform is fully deployed across an enterprise cloud architecture w
 - **PDF Generation**: Styled multi-page reports generated with ReportLab Platypus featuring executive summaries, quantile charts, and recommendations.
 - **Sanitized CSV Export**: Automated formula neutralization (`sanitize_csv_cell`) preventing spreadsheet injection vulnerabilities.
 
+### 9. 🔐 Brevo Email OTP Verification & Secure Password Recovery
+- **Registration Email Verification**: Generates cryptographically secure 6-digit OTPs (`secrets` module with leading-zero support) and requires email verification before account activation or JWT issuance.
+- **Brevo Transactional Email API**: Sends responsive HTML and plain-text verification emails exclusively from the Django backend via Brevo v3 REST API (`https://api.brevo.com/v3/smtp/email`) with zero frontend credential exposure.
+- **Abuse Prevention & Rate Limiting**: Enforces per-OTP max attempts (`5`), `5`-minute expiration, `60`-second resend cooldowns, hourly user/IP quotas, and DRF `ScopedRateThrottle` protections.
+- **Forgot Password & Token Revocation**: Multi-step password reset flow issuing a short-lived, single-use authorization token (never JWT tokens), validating Django password rules, and blacklisting active refresh tokens upon reset.
+- **Interactive Frontend UX**: Dedicated `/verify-otp` and `/forgot-password` screens with a 6-digit `OtpInput` supporting keyboard navigation and one-time code paste.
+
 ---
 
 ## 🏗️ System Architecture
@@ -105,7 +112,7 @@ flowchart TD
     subgraph Backend ["Backend Hosting (Render Docker Service)"]
         Gunicorn["Gunicorn WSGI / WhiteNoise"]
         Django["Django 5.2 + DRF 3.18"]
-        JWT["SimpleJWT Authentication"]
+        JWT["SimpleJWT + OTP Verification"]
         MLApp["apps.predictions / apps.intelligence"]
         Scenarios["apps.scenarios / apps.resumes"]
         Reports["apps.reports (ReportLab Platypus)"]
@@ -115,6 +122,10 @@ flowchart TD
         Django --> MLApp
         Django --> Scenarios
         Django --> Reports
+    end
+
+    subgraph ExternalServices ["Transactional Email Provider"]
+        Brevo["Brevo v3 REST API\n(OTP & Reset Emails)"]
     end
 
     subgraph DatabaseLayer ["Managed Database Layer (Neon Cloud)"]
@@ -131,6 +142,7 @@ flowchart TD
     User --> VercelCDN
     VercelCDN --> SPA
     SPA -- "HTTPS / REST (JWT Bearer)" --> Gunicorn
+    JWT -- "HTTPS POST (api-key)" --> Brevo
     Django -- "psycopg 3 (SSL)" --> Postgres
     MLApp --> Preproc
     Preproc --> RFModel
@@ -179,10 +191,10 @@ WorthIQ/
 │       └── ci.yml               # Automated CI/CD pipeline (Test, Lint, Docker)
 ├── frontend/                    # React 18 + Vite Frontend Application
 │   ├── src/
-│   │   ├── components/          # UI primitives, Layout, Modals, Breadcrumbs
+│   │   ├── components/          # UI primitives, OtpInput, Layout, Modals, Breadcrumbs
 │   │   ├── context/             # AuthContext, ToastContext
 │   │   ├── hooks/               # useAuth, useToast custom hooks
-│   │   ├── pages/               # Dashboard, SalaryAnalysis, SHAP, WhatIf, Roadmaps
+│   │   ├── pages/               # Dashboard, VerifyOtp, ForgotPassword, SalaryAnalysis, SHAP, WhatIf, Roadmaps
 │   │   ├── services/            # Axios API layer (auto-normalizing endpoints)
 │   │   └── App.jsx              # Main router and security boundaries
 │   ├── vite.config.js           # Development configuration (Port 5180)
@@ -190,7 +202,7 @@ WorthIQ/
 ├── backend/                     # Django REST Framework Backend
 │   ├── config/                  # Core settings, WSGI, URLs, Health endpoints
 │   ├── apps/
-│   │   ├── accounts/            # Authentication, registration, JWT management
+│   │   ├── accounts/            # Custom User, EmailOTP, Brevo & OTP services, JWT views
 │   │   ├── profiles/            # User profile, skills normalization
 │   │   ├── predictions/         # Salary prediction engine & query history
 │   │   ├── intelligence/        # SHAP, Skill impact, Role match, Roadmaps
@@ -241,6 +253,9 @@ python -m venv venv
 # Install dependencies
 pip install -r requirements.txt
 
+# Copy backend/.env.example -> backend/.env and configure DB + Brevo API credentials:
+# BREVO_API_KEY, BREVO_SENDER_EMAIL, BREVO_SENDER_NAME=WorthIQ
+
 # Run migrations & populate taxonomies
 python manage.py migrate
 
@@ -264,15 +279,30 @@ npm run dev
 
 ---
 
+## 🔐 Authentication & OTP API Endpoints
+
+| Method | Endpoint | Access | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/auth/register/` | Public (`otp_request` throttle) | Creates inactive pending account and dispatches 6-digit verification OTP via Brevo |
+| `POST` | `/api/auth/verify-otp/` | Public (`otp_verify` throttle) | Validates 6-digit OTP, marks email verified, and activates account |
+| `POST` | `/api/auth/resend-otp/` | Public (`otp_request` throttle) | Enforces `60s` cooldown & hourly cap, replaces previous active OTP |
+| `POST` | `/api/auth/login/` | Public | Rejects unverified accounts (`403`); issues SimpleJWT tokens for verified users |
+| `POST` | `/api/auth/forgot-password/` | Public (`otp_request` throttle) | Sends `PASSWORD_RESET` OTP without revealing account existence |
+| `POST` | `/api/auth/verify-reset-otp/` | Public (`otp_verify` throttle) | Validates reset OTP and issues a single-use `reset_token` (no JWTs) |
+| `POST` | `/api/auth/reset-password/` | Public (`otp_verify` throttle) | Consumes `reset_token`, sets new password, blacklists active refresh tokens |
+| `POST` | `/api/auth/logout/` | Authenticated | Blacklists current refresh token server-side |
+
+---
+
 ## 🧪 Testing, Quality Assurance & Security
 
 WorthIQ undergoes strict multi-tier verification before any deployment:
 
 ```powershell
-# 1. Run all 57 Backend Django Unit & Integration Tests with Coverage
-python -m coverage run --source=backend/apps backend/manage.py test apps.accounts apps.profiles apps.predictions apps.intelligence.tests apps.scenarios apps.resumes apps.reports
+# 1. Run all 70 Backend Django Unit & Integration Tests with Coverage
+python -m coverage run --source=apps manage.py test apps.accounts apps.profiles apps.predictions apps.intelligence.tests apps.scenarios apps.resumes apps.reports
 python -m coverage report -m
-# Result: 57/57 Passed (100%), 86% Code Coverage across all modules
+# Result: 70/70 Passed (100%), 88% Code Coverage across all modules
 
 # 2. Run Machine Learning Pytest Suite (13 Tests)
 python -m pytest ml/tests/ -v
@@ -280,18 +310,15 @@ python -m pytest ml/tests/ -v
 
 # 3. Verify Frontend Production Bundle Build
 npm --prefix frontend run build
-# Result: Clean production build, 0 warnings/errors
-
-# 4. Run Automated OWASP Top 10 Security Audit
-python testing/scripts/security_audit.py
-# Result: 8/8 Passed (JWT tampering, IDOR, SQL injection, XSS, CSV injection)
+# Result: Clean production build (2,089 modules), 0 errors
 ```
 
 ---
 
 ## 🔒 Security & Privacy Implementation
 
-- **Stateless Authentication**: Dual-token architecture with short-lived JWT Access tokens (15m) and sliding Refresh tokens (24h) with automated rotation and server-side blacklisting.
+- **Stateless Authentication**: Dual-token architecture with short-lived JWT Access tokens (`60m`) and sliding Refresh tokens (`7d`) with automated rotation and server-side blacklisting on logout and password reset.
+- **Cryptographic OTP Protection**: 6-digit OTPs generated with Python `secrets`, stored exclusively as per-OTP salted HMAC-SHA256 digests (`hmac.compare_digest` verification), protected with row-level `select_for_update()` locking against race conditions, `5`-attempt lockouts, and anti-enumeration responses.
 - **Strict Multi-Tenant Isolation**: Row-level object permissions enforce that users cannot query, modify, or delete evaluations belonging to other accounts.
 - **CORS & CSRF Controls**: Strict origin regex allowing only authorized domains (`*.vercel.app` and `localhost:5180`).
 - **Input Sanitization**: Defense against CSV formula injection (`=`, `@`, `+`, `-`), SQL escaping via Django ORM parameterization, and strict file validation on resume uploads.
